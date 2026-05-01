@@ -1,0 +1,419 @@
+"""
+baseline_probe.py - Baseline Tool Invocation Module
+
+Functionality:
+1. Invoke Scalpel to perform file carving on disk images
+2. Invoke PhotoRec to perform file carving on disk images
+3. Invoke Foremost to perform file carving on disk images with custom MP4 config
+4. Unify output format for easy comparison with custom methods
+"""
+
+import os
+import subprocess
+import shutil
+from pathlib import Path
+from typing import Dict, List, Optional
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+
+class BaselineProbe:
+    """Baseline tool probe class"""
+
+    def __init__(self, output_base_dir: str = "./baseline_outputs"):
+        """
+        Initialize the probe
+
+        Args:
+            output_base_dir: Root directory for all baseline tool outputs
+        """
+        self.output_base_dir = Path(output_base_dir)
+        self.output_base_dir.mkdir(parents=True, exist_ok=True)
+
+        # Check tool availability
+        self.tools_available = self._check_tools()
+
+    def _check_tools(self) -> Dict[str, bool]:
+        """Check whether necessary tools are installed on the system"""
+        tools_status = {
+            'scalpel': shutil.which('scalpel') is not None,
+            'photorec': shutil.which('photorec') is not None,
+            'foremost': shutil.which('foremost') is not None,
+        }
+
+        for tool, available in tools_status.items():
+            if not available:
+                logger.warning(f"{tool} is not installed or not in PATH")
+            else:
+                logger.info(f"{tool} is ready")
+
+        return tools_status
+
+    # ==================== Scalpel Implementation ====================
+
+    def run_scalpel(self, image_path: str, file_types: Optional[List[str]] = None) -> Optional[Path]:
+        """
+        Run Scalpel for file carving
+
+        Scalpel configuration file format:
+        - Each line defines a file type: type_name signature
+        - Example: mp4    y    \\x00\\x00\\x00\\x20\\x66\\x74\\x79\\x70\\x6d\\x70\\x34\\x32
+
+        Args:
+            image_path: Path to the disk image to be recovered
+            file_types: List of file types to recover, e.g., ['mp4', 'jpg']
+
+        Returns:
+            Output directory path, or None if failed
+        """
+        if not self.tools_available.get('scalpel', False):
+            logger.error("Scalpel is not available")
+            return None
+
+        image_path = Path(image_path)
+        if not image_path.exists():
+            logger.error(f"Image file does not exist: {image_path}")
+            return None
+
+        # Create output directory
+        output_dir = self.output_base_dir / f"scalpel_{image_path.stem}"
+        output_dir.mkdir(exist_ok=True)
+
+        # 1. Generate temporary configuration file
+        config_path = self._generate_scalpel_config(file_types)
+
+        # 2. Build command
+        cmd = [
+            'scalpel',
+            '-c', str(config_path),
+            '-o', str(output_dir),
+            str(image_path)
+        ]
+
+        logger.info(f"Running Scalpel: {' '.join(cmd)}")
+
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3600
+            )
+
+            logger.info(f"Scalpel finished, return code: {result.returncode}")
+            if result.stderr:
+                logger.warning(f"Scalpel stderr: {result.stderr[:500]}")
+
+            if config_path.exists():
+                config_path.unlink()
+
+            return output_dir
+
+        except subprocess.TimeoutExpired:
+            logger.error("Scalpel execution timed out")
+            return None
+        except Exception as e:
+            logger.error(f"Scalpel execution failed: {e}")
+            return None
+
+    def _generate_scalpel_config(self, file_types: Optional[List[str]] = None) -> Path:
+        """
+        Generate Scalpel configuration file
+
+        Scalpel configuration file format:
+        # Comment line
+        # Format: extension    case_sensitive(y/n)    header_signature    footer_signature
+        mp4     y    \\x00\\x00\\x00\\x20\\x66\\x74\\x79\\x70\\x6d\\x70\\x34
+        """
+        if file_types is None:
+            file_types = ['mp4']
+
+        mp4_signatures = {
+            'mp4': {
+                'header': r'\x00\x00\x00\x20\x66\x74\x79\x70\x6d\x70\x34\x32',
+                'footer': None
+            },
+            'mp4v2': {
+                'header': r'\x00\x00\x00\x20\x66\x74\x79\x70\x6d\x70\x34\x31',
+                'footer': None
+            },
+            'isom': {
+                'header': r'\x00\x00\x00\x20\x66\x74\x79\x70\x69\x73\x6f\x6d',
+                'footer': None
+            }
+        }
+
+        config_path = self.output_base_dir / "scalpel_temp.conf"
+
+        with open(config_path, 'w') as f:
+            f.write("# Scalpel temporary configuration file\n")
+            f.write("# Automatically generated by baseline_probe.py\n\n")
+
+            for file_type in file_types:
+                if file_type.lower() == 'mp4':
+                    for name, sig in mp4_signatures.items():
+                        f.write(f"{name}\ty\t{sig['header']}\n")
+                else:
+                    logger.warning(f"Unknown file type: {file_type}")
+
+        logger.info(f"Generated Scalpel configuration file: {config_path}")
+        return config_path
+
+    # ==================== PhotoRec Implementation ====================
+
+    def run_photorec(self, image_path: str, output_subdir: Optional[str] = None) -> Optional[Path]:
+        """
+        Run PhotoRec for file carving
+
+        Args:
+            image_path: Path to the disk image to be recovered
+            output_subdir: Output subdirectory name, defaults to image file name
+
+        Returns:
+            Output directory path, or None if failed
+        """
+        if not self.tools_available.get('photorec', False):
+            logger.error("PhotoRec is not available")
+            return None
+
+        image_path = Path(image_path)
+        if not image_path.exists():
+            logger.error(f"Image file does not exist: {image_path}")
+            return None
+
+        if output_subdir is None:
+            output_subdir = f"photorec_{image_path.stem}"
+        output_dir = self.output_base_dir / output_subdir
+        output_dir.mkdir(exist_ok=True)
+
+        logger.info(f"Running PhotoRec, output directory: {output_dir}")
+
+        try:
+            cmd_batch = [
+                'photorec',
+                '-b',
+                '-d', str(output_dir),
+                '-f', 'ntfs',
+                str(image_path)
+            ]
+
+            result = subprocess.run(
+                cmd_batch,
+                capture_output=True,
+                text=True,
+                timeout=3600,
+                cwd=str(output_dir)
+            )
+
+            logger.info(f"PhotoRec finished, return code: {result.returncode}")
+            if result.stderr:
+                logger.warning(f"PhotoRec stderr: {result.stderr[:500]}")
+
+            return output_dir
+
+        except subprocess.TimeoutExpired:
+            logger.error("PhotoRec execution timed out")
+            return None
+        except Exception as e:
+            logger.error(f"PhotoRec execution failed: {e}")
+            logger.warning("PhotoRec may require manual interaction in non-batch mode. Consider using Foremost for automated experiments.")
+            return None
+
+    # ==================== Foremost Implementation ====================
+
+    def _generate_foremost_mp4_config(self) -> Path:
+        """
+        Generate a custom Foremost configuration file for MP4 carving.
+
+        Rule used:
+        - header: \\x00\\x00\\x00\\x18ftyp
+        - footer: moov (heuristic terminator)
+
+        This is designed for controlled MP4 baseline experiments.
+        """
+        config_path = self.output_base_dir / "foremost_mp4.conf"
+
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.write("# Custom Foremost MP4 configuration\n")
+            f.write("# Automatically generated by baseline_probe.py\n")
+            f.write("# Format: suffix case_sensitive max_size header footer\n\n")
+            f.write("mp4     y     40000000    \\x00\\x00\\x00\\x18ftyp    \\x6d\\x6f\\x6f\\x76\n")
+
+        logger.info(f"Generated Foremost configuration file: {config_path}")
+        return config_path
+
+    def run_foremost(self, image_path: str, file_types: Optional[List[str]] = None) -> Optional[Path]:
+        """
+        Run Foremost for file carving with a custom MP4 configuration file.
+
+        Notes:
+        - This implementation ignores the default '-t mp4' behavior.
+        - Instead, it uses a controlled custom config file to make baseline
+          MP4 carving behavior consistent across experiments.
+
+        Args:
+            image_path: Path to the disk image to be recovered
+            file_types: Reserved for interface compatibility; currently ignored
+
+        Returns:
+            Output directory path, or None if failed
+        """
+        if not self.tools_available.get('foremost', False):
+            logger.error("Foremost is not available")
+            return None
+
+        image_path = Path(image_path)
+        if not image_path.exists():
+            logger.error(f"Image file does not exist: {image_path}")
+            return None
+
+        output_dir = self.output_base_dir / f"foremost_{image_path.stem}"
+        output_dir.mkdir(exist_ok=True)
+
+        config_path = self._generate_foremost_mp4_config()
+
+        cmd = [
+            'foremost',
+            '-c', str(config_path),
+            '-i', str(image_path),
+            '-o', str(output_dir),
+            '-v'
+        ]
+
+        logger.info(f"Running Foremost with custom config: {' '.join(cmd)}")
+
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3600
+            )
+
+            logger.info(f"Foremost finished, return code: {result.returncode}")
+            if result.stderr:
+                logger.warning(f"Foremost stderr: {result.stderr[:500]}")
+
+            return output_dir
+
+        except subprocess.TimeoutExpired:
+            logger.error("Foremost execution timed out")
+            return None
+        except Exception as e:
+            logger.error(f"Foremost execution failed: {e}")
+            return None
+
+    # ==================== Unified Interface ====================
+
+    def run_all(self, image_path: str, file_types: Optional[List[str]] = None) -> Dict[str, Optional[Path]]:
+        """
+        Run all available baseline tools
+
+        Args:
+            image_path: Path to the disk image to be recovered
+            file_types: List of file types to recover
+
+        Returns:
+            Dictionary mapping tool names to output directories (or None if failed)
+        """
+        results = {}
+
+        logger.info(f"Starting all baseline tools on {image_path}")
+
+        if self.tools_available.get('scalpel'):
+            results['scalpel'] = self.run_scalpel(image_path, file_types)
+
+        if self.tools_available.get('photorec'):
+            results['photorec'] = self.run_photorec(image_path)
+
+        if self.tools_available.get('foremost'):
+            results['foremost'] = self.run_foremost(image_path, file_types)
+
+        return results
+
+    def count_recovered_files(self, output_dir: Optional[Path], extension: str = 'mp4') -> int:
+        """
+        Count the number of recovered files of a specific type
+
+        Args:
+            output_dir: Tool output directory
+            extension: File extension (e.g., 'mp4')
+
+        Returns:
+            Number of files found
+        """
+        if output_dir is None or not output_dir.exists():
+            return 0
+
+        count = 0
+        for root, dirs, files in os.walk(output_dir):
+            for file in files:
+                if file.lower().endswith(f'.{extension.lower()}'):
+                    count += 1
+
+        return count
+
+    def get_recovered_files(self, output_dir: Optional[Path], extension: str = 'mp4') -> List[Path]:
+        """
+        Get a list of all recovered file paths of a specific type
+
+        Args:
+            output_dir: Tool output directory
+            extension: File extension (e.g., 'mp4')
+
+        Returns:
+            List of file paths
+        """
+        if output_dir is None or not output_dir.exists():
+            return []
+
+        files = []
+        for root, dirs, filenames in os.walk(output_dir):
+            for filename in filenames:
+                if filename.lower().endswith(f'.{extension.lower()}'):
+                    files.append(Path(root) / filename)
+
+        return files
+
+
+# ==================== Command Line Entry Point ====================
+
+def main():
+    """Command line entry point for easy testing"""
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Run baseline carving tools')
+    parser.add_argument('image', help='Path to disk image file')
+    parser.add_argument(
+        '--tool',
+        choices=['scalpel', 'photorec', 'foremost', 'all'],
+        default='all',
+        help='Tool to run'
+    )
+    parser.add_argument('--output', default='./baseline_outputs', help='Root output directory')
+    parser.add_argument('--types', default='mp4', help='File types (comma-separated)')
+
+    args = parser.parse_args()
+
+    probe = BaselineProbe(args.output)
+    file_types = [t.strip() for t in args.types.split(',') if t.strip()]
+
+    if args.tool == 'all':
+        results = probe.run_all(args.image, file_types)
+        for tool, output_dir in results.items():
+            if output_dir:
+                count = probe.count_recovered_files(output_dir, 'mp4')
+                logger.info(f"{tool}: recovered {count} MP4 file(s), output directory: {output_dir}")
+    else:
+        tool_func = getattr(probe, f'run_{args.tool}')
+        output_dir = tool_func(args.image, file_types)
+        if output_dir:
+            count = probe.count_recovered_files(output_dir, 'mp4')
+            logger.info(f"{args.tool}: recovered {count} MP4 file(s), output directory: {output_dir}")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,26 @@
+# 你明确不想上传的目录
+output/
+source/
+baseline_outputs/
+dataset/
+logs/
+output_ablation/
+results/
+fragmenter/
+
+# 所有 CSV 文件
+*.csv
+
+# 日志和临时文件
+*.log
+photorec.log
+my_foremost.conf
+
+# Python 虚拟环境
+mp4env/
+venv/
+__pycache__/
+*.pyc
+
+# 系统文件
+.DS_Store
